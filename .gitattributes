@@ -1,0 +1,4 @@
+* text=auto
+# Generated, about 29 MB: keep it byte-for-byte and out of diffs and language stats
+index.html -text -diff linguist-generated
+*.jpg binary

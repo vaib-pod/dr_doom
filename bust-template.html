@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>IRON MAN / DOOM — An assembly of light</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;color:#b5d8c3;font-family:Arial,Helvetica,sans-serif}body{display:grid;place-items:center}main{position:relative;width:100vw;height:100vh;height:100svh}canvas{display:block;width:100%;height:100%;cursor:pointer;touch-action:manipulation}button{position:absolute;bottom:2.5%;left:50%;transform:translateX(-50%);border:0;background:transparent;color:#789286;font:9px Arial,sans-serif;letter-spacing:2.5px;padding:12px;cursor:pointer;white-space:nowrap}button:hover,button:focus-visible{color:#ceffe0;outline:1px solid #315c43}#debug{position:absolute;top:10px;left:10px;margin:0;font:11px/1.6 monospace;color:#a7ffc4;pointer-events:none;background:#000a;padding:6px} .sr-only{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
+</style>
+</head>
+<body>
+<main aria-label="Iron Man becoming Doctor Doom in glowing particles">
+<canvas id="scene" width="540" height="960" role="img" aria-label="A bust of Iron Man forms from sparks during one full camera turn. His mask becomes the mask of Doctor Doom, whose silver chain, cape and armour then assemble.">Your browser needs HTML canvas support.</canvas>
+<button id="replay" type="button" aria-label="Replay animation">↻ &nbsp; REPLAY / SPACE</button>
+<pre id="debug" hidden></pre>
+<span class="sr-only">Click the image or press Space or R to replay. The animation contains glowing and flickering particles.</span>
+</main>
+<script>
+'use strict';
+(() => {
+  // Every visible pixel of both figures is a dot sampled from the supplied GLBs (see bake_bust.py).
+  let W=960;const H=960,TAU=Math.PI*2,END=32;
+  const canvas=document.getElementById('scene'),ctx=canvas.getContext('2d',{alpha:false});
+  const debug=document.getElementById('debug'),params=new URLSearchParams(location.search);
+  const DEBUG=params.has('debug'),LOOP=params.has('loop');debug.hidden=!DEBUG;
+  const clamp=(x,a=0,b=1)=>Math.max(a,Math.min(b,x));
+  const ease=x=>{x=clamp(x);return x<.5?4*x*x*x:1-Math.pow(-2*x+2,3)/2};
+  let seed=0xD00F2026;
+  function random(){seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t^=t+Math.imul(t^t>>>7,61|t);return((t^t>>>14)>>>0)/4294967296}
+  function decode(text){const s=atob(text),a=new Uint8Array(s.length);for(let i=0;i<s.length;i++)a[i]=s.charCodeAt(i);return a.buffer}
+  // Per dot, 20 bytes: position i16x3, detail normal i8x3, surface normal i8x3,
+  // texture colour u8x3, occlusion, key shadow, kind*16+group, spacing, detail level.
+  // Order: Iron Man body, Iron Man mask, Doom mask, rest of Doom.
+  const STRIDE=20,dotData=decode('__DOTS__'),N=dotData.byteLength/STRIDE,MOTES=180;
+  const partner=new Uint8Array(decode('__PARTNER__')),MORPH_AT=__MORPH_AT__,IRON_END=__IRON_END__; // where each mask dot comes from or goes to
+  const glCanvas=document.createElement('canvas');
+  const gl=glCanvas.getContext('webgl',{alpha:false,antialias:false,powerPreference:'high-performance'});
+  // Cue sheet, in seconds. Groups: 0 Doom eyes, 1 mask, 2 torso, 3 cape, 4 chain,
+  // 5 clasps, 6 hood, 7 armour and arms, 8 Iron Man body, 9 Iron Man mask.
+  const CAMERA=`uniform vec2 uViewport;uniform vec3 uEye,uRight,uUp,uForward;uniform float uFocal,uTime;
+    vec4 view(vec3 p,float bias){
+      vec3 q=p-uEye;float depth=dot(q,uForward),d=max(depth-bias,.01);
+      return vec4(2.0*uFocal*vec2(dot(q,uRight),dot(q,uUp))/uViewport,(d*1.040816-1.224490)*depth/d,depth);}
+    float morphAt(float ironY){return 11.1+(4.1-ironY)*.62;}
+    float startOf(float g,vec3 p){
+      if(g<1.5||g>5.5&&g<6.5)return 12.4;
+      if(g<2.5)return 14.1+(2.6-p.y)*.35;
+      if(g<3.5)return 19.1+(3.2-p.y)*.75;
+      if(g<4.5)return 15.6+(p.x+1.2)*.74;
+      if(g<5.5)return p.x<0.0?14.9:16.9;
+      if(g<7.5)return 23.0+(3.2-p.y)*.45;
+      return .2+(p.y-.4)*1.5;} // Iron Man rises from the waist to the crown
+    float leaveAt(float g,vec3 p){return g<7.5?1e3:g<8.5?9.9+p.y*.26:11.1;}`;
+  // Invisible: this pass only fills the depth buffer so far-side dots stay hidden.
+  const OCCLUDER_V=`attribute vec4 aPosition;varying float vAge;${CAMERA}
+    void main(){vec3 p=aPosition.xyz/4096.0;float g=aPosition.w;
+      vAge=min(uTime-(g<1.5||g>5.5&&g<6.5?morphAt(clamp(p.y,2.7,4.1)):startOf(g,p))-(g>3.5&&g<4.5?.7:1.25),(leaveAt(g,p)-uTime)*2.0+.7);gl_Position=view(p,0.0);}`;
+  const OCCLUDER_F=`precision mediump float;varying float vAge;
+    void main(){if(vAge<.7*fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*437.58))discard;gl_FragColor=vec4(0.0);}`;
+  const DOT_V=`attribute vec3 aPosition,aDetail,aSurface,aColor,aPartner;attribute vec4 aBake,aRandom;attribute float aLevel;
+    uniform float uPixel,uFormed,uPulse,uThin;varying vec3 vColor;varying float vRadius;${CAMERA}
+    float ease(float x){x=clamp(x,0.0,1.0);return x<.5?4.0*x*x*x:1.0-pow(2.0-2.0*x,3.0)*.5;}
+    void hide(){gl_Position=vec4(2.0,2.0,2.0,1.0);gl_PointSize=1.0;vColor=vec3(0.0);vRadius=1.0;}
+    void main(){
+      vec4 r=aRandom;float ph=r.w*6.2831853,doomTime=smoothstep(11.0,13.0,uTime);
+      if(aBake.z>250.0){ // Drifting embers around the figures.
+        float q=fract(uTime*.05+r.x);vec3 p=vec3(sin(r.y*6.283+uTime*.1)*(1.6+r.z*1.6),q*5.2,cos(r.y*6.283+uTime*.1)*(1.6+r.z));
+        gl_Position=view(p,0.0);vRadius=min((1.0+r.w)*10.0/max(gl_Position.w,2.5),3.5)*uPixel;gl_PointSize=vRadius*2.0+2.0;
+        vColor=mix(mix(vec3(1.0,.50,.16),vec3(.1,.75,.35),doomTime),vec3(1.0,.75,.45),step(.85,r.w))*(.35+.65*uFormed)*.55*sin(q*3.14159)*uPulse;return;}
+      vec3 home=aPosition/4096.0,other=aPartner/4096.0,p=home;
+      float ao0=aBake.x/255.0,shadow0=aBake.y/255.0,space=aBake.w/255.0*__UNIT__;
+      float kind=floor(aBake.z/16.0),group=aBake.z-kind*16.0;
+      float iron=step(7.5,group),mask=iron>.5?step(8.5,group):1.0-step(1.5,group),hood=step(5.5,group)*step(group,6.5),swap=max(mask,hood),chain=step(3.5,group)*step(group,4.5);
+      float alpha=1.0,hot=0.0,u=1.0,age=9.0,dur=1.0;
+      float loose=step(fract(r.x*91.7+r.z*37.3),.03); // only a few waiting dots glow as dust
+      float m=swap>.5?clamp((uTime-morphAt(iron>.5?home.y:other.y)-r.x*.22)/1.15,0.0,1.0):0.0;
+      if(swap>.5&&iron<.5&&m<=0.0||swap>.5&&iron>.5&&m>=1.0){hide();return;}
+      if(swap>.5&&m>0.0&&m<1.0){
+        // Faceplate to mask, helmet to hood: both clouds share one path and cross-fade in mid-air.
+        vec3 a=iron>.5?home:other,b=iron>.5?other:home;float e=ease(m),arc=sin(e*3.1415927);
+        p=mix(a,b,e)+arc*(vec3(sin(a.y*9.0+uTime*2.0),cos(a.x*11.0+uTime*1.6),0.0)*.05+(r.yzw-.5)*.16+vec3(0.0,0.0,.16+.14*sin(a.y*7.0+a.x*5.0)));
+        alpha=iron>.5?1.0-smoothstep(.38,.68,e):smoothstep(.32,.62,e);hot=arc*arc;
+      }else if(swap<.5||iron>.5){
+        dur=chain>.5?.75+r.y*.3:1.12+r.y*.45;age=uTime-startOf(group,home)-r.x*(chain>.5?.12:.45);u=clamp(age/dur,0.0,1.0);float e=ease(u);
+        if(u<1.0){
+          float a=r.z*6.2831853,rad=2.2+r.w*4.8,b=a+1.1+r.y*1.5,drift=uTime*.15+ph;
+          vec3 dust=vec3(cos(a)*rad,-1.0+fract(r.x*7.31+r.y*3.7)*7.0,sin(a)*rad)+vec3(sin(drift),cos(drift*.8),sin(drift*.7))*.22;
+          vec3 ctl=vec3(cos(b)*rad*.8,home.y+1.0+r.x*2.0,sin(b)*rad*.8);
+          float s=(1.0-e)*1.1,cs=cos(s),ss=sin(s);ctl.xz=vec2(ctl.x*cs-ctl.z*ss,ctl.x*ss+ctl.z*cs);
+          p=mix(mix(dust,ctl,e),mix(ctl,home,e),e);
+        }else{float k=age-dur;p=home+aSurface*.045*exp(-k*7.0)*sin(k*23.0);}
+        float gone=clamp((uTime-leaveAt(group,home)-r.x*.5)/1.5,0.0,1.0);
+        if(iron>.5&&mask<.5&&gone>0.0){ // Iron Man's armour lets go and drifts off as embers.
+          if(gone>=1.0){hide();return;}
+          float g2=gone*gone;p+=(aSurface*(.4+r.y*1.2)+vec3((r.z-.5)*1.4,-.3+r.w*1.5,-.5*r.y))*g2;alpha=pow(1.0-gone,1.6);hot=smoothstep(0.0,.4,gone);}
+      }
+      vec4 q=view(p,.022);if(q.w<.7){hide();return;}
+      vec3 v=normalize(uEye-p),n=normalize(aDetail),g=normalize(aSurface);
+      float facing=dot(g,v),inside=smoothstep(.02,-.12,facing);if(facing<0.0){n=-n;g=-g;facing=-facing;}
+      vec3 L=vec3(-.436,.698,.568),B=normalize(vec3(.62,.39,-.68)),F=normalize(v+uRight*.45+vec3(0.0,.35,0.0));
+      float lit=mask*(1.0-iron); // keep the mask readable in the shade of the hood
+      float ao=mix(mask>.5?mix(.42,1.0,ao0):sqrt(ao0)*.85+.05,1.0,lit*.25),shadow=mix(mask>.5?mix(.25,1.0,shadow0):shadow0,1.0,lit*.35);
+      ao=mix(ao,.16,inside);shadow*=1.0-inside;
+      vec3 albedo=pow(aColor,vec3(2.0));float lum=dot(albedo,vec3(.2126,.7152,.0722));
+      float metal=kind<.5||kind>3.5?1.0:0.0;vec3 glint=mix(vec3(.10,.42,.22),vec3(.80,.92,.90),metal);
+      if(kind<.5)albedo=mix(albedo,vec3(lum)*vec3(.92,1.02,1.0),.45)*(mask>.5?1.2+3.6*sqrt(lum):1.3)+(mask>.5?.004:.014);
+      else if(kind<1.5)albedo=mix(albedo,vec3(.16,1.0,.46)*lum*1.2,.45)*2.8+vec3(.001,.010,.005);
+      else if(kind>2.5&&kind<3.5)albedo=mix(albedo,vec3(lum),.45)*vec3(.80,.68,.58);
+      else if(kind>3.5&&kind<4.5){albedo=albedo*1.9+vec3(.035,.002,.002);glint=vec3(1.0,.30,.20);}
+      else if(kind>4.5&&kind<5.5){albedo=albedo*vec3(1.75,1.45,1.0)*1.25+vec3(.02,.013,.004);glint=vec3(1.0,.80,.45);}
+      else if(kind>5.5)albedo=albedo*1.5+.012;
+      float key=max(dot(n,L),0.0)*shadow,back=max(dot(n,B),0.0),fill=max(dot(n,F),0.0);
+      float shine=pow(max(dot(n,normalize(L+v)),0.0),mix(22.0,38.0,metal))*(.25+.75*shadow);
+      float shine2=pow(max(dot(n,normalize(F+v)),0.0),26.0)*ao;
+      float rim=pow(1.0-facing,3.0)*(1.0-inside);
+      vec3 c=albedo*(ao*ao*(.20+.10*n.y)+1.25*key+.5*back*ao+.85*fill*fill*ao);
+      c+=glint*(shine*mix(.14,.42,metal)+shine2*mix(.06,.30,metal))*(.25+sqrt(lum))*ao;
+      c+=mix(mix(vec3(.02,.16,.07),vec3(.12,.22,.18),metal),vec3(.30,.13,.06),iron)*rim*(.35+.65*max(0.0,dot(g,B)+.35))*uPulse;
+      // A slow band of light travels down the finished armour.
+      c+=albedo*uFormed*pow(max(0.0,cos(p.y*1.1+p.x*.5-uTime*1.3)),40.0)*.8*ao;
+      if(kind>1.5&&kind<2.5)c=mix(pow(aColor,vec3(1.6)),vec3(lum),.55)*vec3(1.0,1.08,1.05)*(1.1+.6*shine); // his own eyes, behind the mask
+      if(kind>6.5)c=vec3(.42,.80,1.0)*(.08+3.0*smoothstep(7.3,7.9,uTime+r.y*.2)*(.85+.15*sin(uTime*9.0)));
+      c*=1.0+.14*sin(uTime*1.7+ph*3.0);
+      c=pow(c/(c+.75)*1.5,vec3(.68)); // per-dot tone curve
+      // Dots seen edge-on bunch together; thin them so silhouettes do not become lines.
+      c*=mix(.10,1.0,smoothstep(0.0,.5,facing));
+      if(group>1.5&&group<2.5)c*=mix(.55,1.0,smoothstep(22.8,24.8,uTime)); // the chest stays dim behind the chain at first
+      float arrival=exp(-pow((age-dur)/.15,2.0));
+      vec3 spark=iron>.5?mix(vec3(1.0,.42,.12),vec3(1.0,.72,.36),r.y):mix(vec3(.10,.72,.34),vec3(.45,.62,.56),chain>.5||group>4.5&&group<5.5?.95:metal*.6);
+      float dustOn=iron>.5?1.0:smoothstep(10.6,13.0,uTime);
+      float early=mix(loose*dustOn*(.22+.25*pow(.5+.5*sin(uTime*1.4+ph),3.0)),.34,smoothstep(.12,.7,u));
+      c=mix(spark*early,c,smoothstep(.72,1.0,u))+spark*arrival*(chain>.5?.45:.22);
+      c=mix(c,mix(vec3(1.0,.62,.26),vec3(.35,1.0,.60),swap*smoothstep(.2,.8,m))*(.25+.75*max(c.r,max(c.g,c.b))),hot*.6);
+      if(swap>.5&&m>0.0&&uTime<14.0)alpha*=1.0-inside*(1.0-smoothstep(13.4,14.0,uTime)); // no far side showing through mid-change
+      c*=alpha*smoothstep(.46,1.15,home.y);
+      // Level of detail: show as many dots as fit at this distance without touching.
+      float perUnit=uFocal*uPixel/q.w,gap=(mask>.5?1.5:1.9)*uThin,reach=space*pow(__RATIO__,__LEVELS__-aLevel*(__LEVELS__+1.0));
+      c*=smoothstep(.80,1.05,reach*perUnit/gap*1.17);
+      float size=max(space*perUnit,gap)*(.40+.14*smoothstep(.1,.8,max(c.r,c.g)));
+      vRadius=max(size,.55)*(1.0+.35*arrival);
+      if(u<1.0)vRadius=mix(min(vRadius,2.2*uPixel),vRadius,smoothstep(.75,1.0,u));
+      if(u<.7)vRadius=max(vRadius,loose*uPixel*(.9+r.y));
+      gl_Position=q;gl_PointSize=vRadius*2.0+2.0;vColor=c;
+      if(max(c.r,max(c.g,c.b))<.006)hide();
+    }`;
+  const DOT_F=`precision mediump float;varying vec3 vColor;varying float vRadius;
+    void main(){float d=length(gl_PointCoord-.5)*(vRadius*2.0+2.0);gl_FragColor=vec4(vColor*clamp(vRadius+.5-d,0.0,1.0),1.0);}`;
+  function program(vs,fs,names){
+    const p=gl.createProgram();
+    for(const [type,source] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));gl.attachShader(p,s)}
+    names.forEach((name,i)=>gl.bindAttribLocation(p,i,name));gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));
+    const u={};for(let i=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i--;){const name=gl.getActiveUniform(p,i).name;u[name]=gl.getUniformLocation(p,name)}
+    return{p,u};
+  }
+  let occluder,dots,buffers;
+  const figures=[['__OCC_IRON__','__IDX_IRON__'],['__OCC_DOOM__','__IDX_DOOM__']].map(([v,i])=>({v:new Int16Array(decode(v)),i:new Uint16Array(decode(i))}));
+  function setup(){
+    const make=(target,data)=>{const b=gl.createBuffer();gl.bindBuffer(target,b);gl.bufferData(target,data,gl.STATIC_DRAW);return b};
+    occluder=program(OCCLUDER_V,OCCLUDER_F,['aPosition']);
+    dots=program(DOT_V,DOT_F,['aPosition','aDetail','aSurface','aColor','aBake','aRandom','aPartner','aLevel']);
+    const all=new Uint8Array((N+MOTES)*STRIDE);all.set(new Uint8Array(dotData));for(let i=N;i<N+MOTES;i++)all[i*STRIDE+17]=255;
+    const rnd=new Float32Array((N+MOTES)*4);for(let i=0;i<rnd.length;i++)rnd[i]=random();
+    const pairs=new Uint8Array((N+MOTES)*8);pairs.set(partner,MORPH_AT*8);
+    buffers={dots:make(gl.ARRAY_BUFFER,all),random:make(gl.ARRAY_BUFFER,rnd),pairs:make(gl.ARRAY_BUFFER,pairs),
+      mesh:figures.map(f=>({v:make(gl.ARRAY_BUFFER,f.v),i:make(gl.ELEMENT_ARRAY_BUFFER,f.i),n:f.i.length}))};
+    gl.clearColor(0,0,0,1);gl.blendFunc(gl.ONE,gl.ONE);
+  }
+  if(gl){setup();glCanvas.addEventListener('webglcontextlost',e=>e.preventDefault());glCanvas.addEventListener('webglcontextrestored',setup)}
+  // Each section is sorted coarse to fine: [first, end, visible from, visible until, finest gap].
+  const SECTIONS=[[0,MORPH_AT,0,13.1,1.9],[MORPH_AT,IRON_END,0,13.5,1.5],[IRON_END,MORPH_AT+partner.length/8,10.9,1e9,1.5],[MORPH_AT+partner.length/8,N,10.6,1e9,1.9]];
+  const reach=new Float32Array(N);{const b=new Uint8Array(dotData);for(let i=0;i<N;i++)reach[i]=b[i*STRIDE+18]/255*__UNIT__*Math.pow(__RATIO__,__LEVELS__-b[i*STRIDE+19]/255*(__LEVELS__+1))}
+  let thin=1; // grows when the machine cannot keep up: fewer, slightly larger dots
+  let aura,warmAura,vignette,dpr=1,drawn=0;
+  function drawDots(t,cam,focal,formed,pulse){
+    if(!gl||gl.isContextLost())return;
+    const common=u=>{gl.uniform2f(u.uViewport,W,H);gl.uniform1f(u.uFocal,focal);gl.uniform1f(u.uTime,t);
+      gl.uniform3fv(u.uEye,cam.eye);gl.uniform3fv(u.uRight,cam.right);gl.uniform3fv(u.uUp,cam.up);gl.uniform3fv(u.uForward,cam.forward)};
+    gl.viewport(0,0,glCanvas.width,glCanvas.height);gl.depthMask(true);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);
+    for(let i=1;i<8;i++)gl.disableVertexAttribArray(i);gl.enableVertexAttribArray(0);
+    gl.useProgram(occluder.p);common(occluder.u);gl.disable(gl.BLEND);gl.colorMask(false,false,false,false);
+    const mesh=buffers.mesh[t<12.3?0:1];gl.bindBuffer(gl.ARRAY_BUFFER,mesh.v);gl.vertexAttribPointer(0,4,gl.SHORT,false,8,0);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.i);gl.drawElements(gl.TRIANGLES,mesh.n,gl.UNSIGNED_SHORT,0);
+    gl.colorMask(true,true,true,true);gl.depthMask(false);gl.enable(gl.BLEND);gl.useProgram(dots.p);common(dots.u);
+    gl.uniform1f(dots.u.uPixel,glCanvas.height/H);gl.uniform1f(dots.u.uFormed,formed);gl.uniform1f(dots.u.uPulse,pulse);
+    for(let i=0;i<8;i++)gl.enableVertexAttribArray(i);gl.bindBuffer(gl.ARRAY_BUFFER,buffers.dots);
+    gl.vertexAttribPointer(0,3,gl.SHORT,false,STRIDE,0);gl.vertexAttribPointer(1,3,gl.BYTE,true,STRIDE,6);gl.vertexAttribPointer(2,3,gl.BYTE,true,STRIDE,9);gl.vertexAttribPointer(3,3,gl.UNSIGNED_BYTE,true,STRIDE,12);gl.vertexAttribPointer(4,4,gl.UNSIGNED_BYTE,false,STRIDE,15);gl.vertexAttribPointer(7,1,gl.UNSIGNED_BYTE,true,STRIDE,19);
+    gl.bindBuffer(gl.ARRAY_BUFFER,buffers.random);gl.vertexAttribPointer(5,4,gl.FLOAT,false,16,0);
+    gl.bindBuffer(gl.ARRAY_BUFFER,buffers.pairs);gl.vertexAttribPointer(6,3,gl.SHORT,false,8,0);
+    // Draw only the sections on stage, and only down to the finest dot this distance can show.
+    gl.uniform1f(dots.u.uThin,thin);drawn=0;
+    const nearest=Math.max(.8,cam.dist<6?cam.dist+cam.z-1.75:cam.dist-2.7),perUnit=focal*glCanvas.height/H/nearest;
+    for(const [first,end,from,until,gap] of SECTIONS){
+      if(t<from||t>until)continue;const least=.80*gap*thin/1.17/perUnit;let lo=first,hi=end;
+      while(lo<hi){const mid=lo+hi>>1;if(reach[mid]>=least)lo=mid+1;else hi=mid}
+      if(lo>first){gl.drawArrays(gl.POINTS,first,lo-first);drawn+=lo-first}
+    }
+    gl.drawArrays(gl.POINTS,N,MOTES);
+  }
+  function resize(){
+    W=Math.round(H*window.innerWidth/window.innerHeight);dpr=Math.min(2,window.devicePixelRatio||1);
+    // Match the backing store to real pixels so each dot stays crisp.
+    canvas.width=glCanvas.width=Math.round(window.innerWidth*dpr);canvas.height=glCanvas.height=Math.round(window.innerHeight*dpr);
+    ctx.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);
+    const radius=Math.min(W*.60,H*.53);
+    const glow=(...colors)=>{const g=ctx.createRadialGradient(W/2,H*.46,10,W/2,H*.46,radius);colors.forEach((c,i)=>g.addColorStop([0,.55,1][i],c));return g};
+    aura=glow('#061712','#020a08','#000000');warmAura=glow('#1a0a05','#0b0402','#000000');
+    vignette=ctx.createRadialGradient(W/2,H*.50,radius*.65,W/2,H*.50,Math.max(W,H)*.70);vignette.addColorStop(0,'#00000000');vignette.addColorStop(1,'#000000e0');
+  }
+  window.addEventListener('resize',resize);resize();
+  // Camera path: time, yaw, pitch, look-at x y z, distance. One unbroken curve.
+  const PATH=[
+    [0,    -6.283,.10, -.06,2.20,.15, 10.2],  // a full, continuous turn while Iron Man assembles
+    [4,    -3.40, .12, -.06,2.20,.15, 10.0],
+    [7.6,  -.86,  .07, -.07,2.35,.25, 9.2],
+    [9.3,  -.14,  .04, -.08,3.00,.60, 5.8],   // the turn flows straight into the push-in
+    [10.9,  .00,  .00, -.08,3.36,.90, 3.35],
+    [13.5,  .05, -.06, -.08,3.44,.90, 3.45],  // mask becomes mask
+    [14.5, -.02, -.06, -.08,3.42,.90, 3.35],
+    [15.9, -.26,  .04, -.36,2.10,.80, 3.9],   // down to the chest; follow the chain link by link
+    [18.6,  .16,  .05, -.02,2.16,.80, 4.5],
+    [21.1, 2.72,  .10,  .00,2.35,.00, 8.2],   // round to the back for the cape
+    [22.9, 3.70,  .10,  .00,2.35,.00, 9.0],
+    [26.8, 6.283, .045, .00,2.20,.00, 9.9],   // and out to the finished figure
+    [31.2, 6.283, .045, .00,2.20,.00, 9.35]];
+  const SLOPES=PATH.map((_,k)=>PATH[0].map((_,c)=>{ // monotone cubic: smooth, never overshoots
+    const d=i=>(PATH[i+1][c]-PATH[i][c])/(PATH[i+1][0]-PATH[i][0]);
+    if(k===0)return d(0);if(k===PATH.length-1)return 0;const a=d(k-1),b=d(k);return a*b<=0?0:2*a*b/(a+b)}));
+  function cameraAt(t){
+    const last=PATH.length-1;t=clamp(t,0,PATH[last][0]);let k=0;while(k<last-1&&t>=PATH[k+1][0])k++;
+    const h=PATH[k+1][0]-PATH[k][0],s=(t-PATH[k][0])/h,s2=s*s,s3=s2*s;
+    const [,yaw,pitch,x,y,z,dist]=PATH[k].map((p,c)=>(2*s3-3*s2+1)*p+(s3-2*s2+s)*h*SLOPES[k][c]+(3*s2-2*s3)*PATH[k+1][c]+(s3-s2)*h*SLOPES[k+1][c]);
+    const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+    return{yaw,dist,z,eye:[x+sy*cp*dist,y+sp*dist,z+cy*cp*dist],right:[cy,0,-sy],up:[-sy*sp,cp,-cy*sp],forward:[-sy*cp,-sp,-cy*cp]};
+  }
+  let start=performance.now(),last=start,fps=60,debugTime=0;
+  function replay(){start=performance.now()}
+  canvas.addEventListener('click',replay);document.getElementById('replay').addEventListener('click',replay);
+  window.addEventListener('keydown',e=>{if(e.code==='Space'||e.key.toLowerCase()==='r'){e.preventDefault();if(!e.repeat)replay()}});
+  const FREEZE=params.has('t')?Number(params.get('t')):null; // ?t=12 holds one moment
+  let slow=0;
+  function render(now){
+    requestAnimationFrame(render);
+    if(now-last<11.5)return; // about 60-72 frames a second is plenty; spare the battery on fast displays
+    let t=FREEZE===null?(now-start)/1000:FREEZE;if(LOOP&&t>=END){start=now;t=0}
+    const dt=now-last;last=now;if(dt>0&&dt<300)fps=fps*.94+(1000/dt)*.06;
+    if(FREEZE===null&&dt<300){slow=dt>24?slow+dt:Math.max(0,slow-dt*.5);if(slow>350&&thin<1.9){thin*=1.12;slow=0}}
+    const cam=cameraAt(t),formed=ease((t-25.2)/1.8),pulse=.85+.15*Math.sin(TAU*t/3.2),doom=ease((t-11.2)/2);
+    drawDots(t,cam,10*Math.min(W/5.85,H/5.65),formed,pulse);
+    ctx.globalCompositeOperation='source-over';ctx.globalAlpha=1;ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);
+    const glow=.2+.5*ease(t/7);ctx.globalAlpha=glow*(1-doom);ctx.fillStyle=warmAura;ctx.fillRect(0,0,W,H);ctx.globalAlpha=glow*doom;ctx.fillStyle=aura;ctx.fillRect(0,0,W,H);ctx.globalAlpha=1;
+    if(gl){ctx.globalCompositeOperation='lighter';ctx.drawImage(glCanvas,0,0,W,H);ctx.globalCompositeOperation='source-over'}
+    else{ctx.textAlign='center';ctx.fillStyle='#8fae9a';ctx.font='16px Arial';ctx.fillText('This animation needs WebGL. Please enable hardware acceleration.',W/2,H/2)}
+    ctx.fillStyle=vignette;ctx.fillRect(0,0,W,H);
+    // Minimal title treatment stays outside the figure's silhouette.
+    // Titles step aside while the camera is close.
+    const title=(alpha,top,name,line,tint)=>{if(alpha<.01)return;ctx.textAlign='center';ctx.fillStyle=tint;
+      ctx.globalAlpha=.55*alpha;ctx.font='9px Arial';ctx.fillText(top,W/2,26);ctx.globalAlpha=.8*alpha;ctx.font='24px Georgia';ctx.fillText(name,W/2,H-90);
+      ctx.globalAlpha=.45*alpha;ctx.font='8px Arial';ctx.fillText(line,W/2,H-64)};
+    title(ease((t-.5)/1.5)*(1-ease((t-7.2)/.9)),'S T A R K   I N D U S T R I E S   /   M A R K   L X X X V','I  R  O  N     M  A  N',t<6.2?'A S S E M B L I N G':'I   A M   I R O N   M A N','#e2bd96');
+    title(ease((t-24.8)/2),'L A T V E R I A   /   T H E   S O V E R E I G N','D  O  O  M','A L L   W I L L   B O W','#b9d6c2');
+    ctx.globalAlpha=1;
+    if(DEBUG&&now-debugTime>250){debugTime=now;debug.textContent='TIME  '+t.toFixed(2)+' s\nFPS   '+fps.toFixed(1)+'\nDOTS  '+drawn+' / '+N+'\nTHIN  '+thin.toFixed(2)+'\nDPR   '+dpr+'\nYAW   '+(cam.yaw/Math.PI*180).toFixed(0)+'°\nDIST  '+cam.dist.toFixed(2)}
+  }
+  // Read-only diagnostic metadata is useful when inspecting the standalone file.
+  window.doomInfo=Object.freeze({dots:N,logicalHeight:H,duration:END,seed:'D00F2026',subject:'Iron Man to Doctor Doom, dots only',source:'iron-man_mark_85__rigged.glb, victor_von_doom.glb'});
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>
